@@ -56,7 +56,7 @@ def make_input_output_loader(
                 data = gzip.decompress(data)
             except Exception:
                 pass
-            x = np.load(io.BytesIO(data))
+            x = np.load(io.BytesIO(data), allow_pickle=True)
         return x
 
     def prep_x(x):

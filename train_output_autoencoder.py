@@ -116,7 +116,7 @@ def make_output_only_loader(
                 data = gzip.decompress(data)
             except Exception:
                 pass
-            y = np.load(io.BytesIO(data))
+            y = np.load(io.BytesIO(data), allow_pickle=True)
 
         if not isinstance(y, np.ndarray):
             raise TypeError(f"Expected numpy array or bytes for output.npy, got {type(y)}")
