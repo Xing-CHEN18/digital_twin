@@ -12,6 +12,7 @@ TRUE scratch end-to-end training:
 """
 
 import argparse
+import gzip
 import io
 import random
 from pathlib import Path
@@ -26,6 +27,7 @@ from train_output_autoencoder import (
     list_shards,
     split_by_shards,
     OutputConvAutoencoder,
+    estimate_mean_std,
 )
 
 # -------------------------------------------------
@@ -37,8 +39,11 @@ def make_input_output_loader(
     num_workers,
     training,
     shuffle_buffer,
-    input_key="input.npy",
-    output_key="output.npy",
+    input_key="input.npy.gz",
+    output_key="output.npy.gz",
+    normalize_y="none",
+    y_mean=0.0,
+    y_std=1.0,
 ):
     ds = wds.WebDataset(shards, resampled=False, shardshuffle=False)
     if training and shuffle_buffer > 0:
@@ -46,7 +51,12 @@ def make_input_output_loader(
 
     def decode(x):
         if isinstance(x, (bytes, bytearray, memoryview)):
-            x = np.load(io.BytesIO(x))
+            data = bytes(x)
+            try:
+                data = gzip.decompress(data)
+            except Exception:
+                pass
+            x = np.load(io.BytesIO(data))
         return x
 
     def prep_x(x):
@@ -59,9 +69,12 @@ def make_input_output_loader(
         y = decode(y)
         if y.ndim == 2:
             y = y[None]
-        return torch.from_numpy(y).float()
+        t = torch.from_numpy(y).float()
+        if normalize_y == "standard":
+            t = (t - y_mean) / (y_std + 1e-8)
+        return t
 
-    ds = ds.decode().to_tuple(input_key, output_key).map_tuple(prep_x, prep_y)
+    ds = ds.to_tuple(input_key, output_key).map_tuple(prep_x, prep_y)
 
     return DataLoader(
         ds.batched(batch_size, partial=not training),
@@ -145,10 +158,12 @@ def main():
     ap.add_argument("--normalize_y", choices=["none", "standard"], default="standard")
     ap.add_argument("--y_stat_batches", type=int, default=200)
 
-    ap.add_argument("--batch_size", type=int, default=512)
+    ap.add_argument("--batch_size", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=200)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--weight_decay", type=float, default=1e-4)
+    ap.add_argument("--warmup_epochs", type=int, default=5)
+    ap.add_argument("--grad_clip", type=float, default=1.0)
 
     ap.add_argument("--scheduler", choices=["none", "plateau"], default="none")
 
@@ -170,11 +185,25 @@ def main():
     shards = list_shards(args.prepared_wds)
     train_shards, val_shards = split_by_shards(shards, args.seed, args.train_frac)
 
+    # Estimate y normalization stats
+    y_mean, y_std = 0.0, 1.0
+    if args.normalize_y == "standard":
+        print("[INFO] estimating y mean/std from training shards ...")
+        y_mean, y_std = estimate_mean_std(
+            train_shards,
+            num_batches=args.y_stat_batches,
+            batch_size=min(args.batch_size, 64),
+            num_workers=min(args.num_workers, 4),
+        )
+        print(f"[INFO] y_mean={y_mean:.6f} y_std={y_std:.6f}")
+
     train_loader = make_input_output_loader(
-        train_shards, args.batch_size, args.num_workers, True, args.shuffle_buffer
+        train_shards, args.batch_size, args.num_workers, True, args.shuffle_buffer,
+        normalize_y=args.normalize_y, y_mean=y_mean, y_std=y_std,
     )
     val_loader = make_input_output_loader(
-        val_shards, args.batch_size, args.num_workers, False, 0
+        val_shards, args.batch_size, args.num_workers, False, 0,
+        normalize_y=args.normalize_y, y_mean=y_mean, y_std=y_std,
     )
 
     # Models
@@ -186,23 +215,27 @@ def main():
         dropout=args.ae_dropout,
     ).to(device)
 
-    # Freeze encoder forever
-    for p in ae.parameters():
-        p.requires_grad_(True)
-    for name, p in ae.named_parameters():
-        if name.startswith("enc"):
-            p.requires_grad_(False)
-
+    # Only include decode-side AE params (encoder is not in the forward path)
+    decode_prefixes = ("from_latent", "post_latent", "dec", "up4", "out_proj")
+    ae_decode_params = [
+        p for n, p in ae.named_parameters()
+        if any(n.startswith(pfx) for pfx in decode_prefixes)
+    ]
     optimizer = torch.optim.AdamW(
-        list(student.parameters()) + list(p for p in ae.parameters() if p.requires_grad),
+        list(student.parameters()) + ae_decode_params,
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
 
-    scheduler = None
+    scaler = torch.amp.GradScaler(device.type, enabled=(device.type == "cuda"))
+
+    warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=1e-2, total_iters=args.warmup_epochs
+    )
+    plateau_scheduler = None
     if args.scheduler == "plateau":
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode="min", patience=6, factor=0.5, min_lr=1e-6, verbose=True
+        plateau_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", patience=6, factor=0.5, min_lr=1e-6
         )
 
     loss_fn = nn.HuberLoss()
@@ -218,19 +251,25 @@ def main():
 
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
-            z = student(x)
-            y_hat = ae.decode(z)
-            loss = loss_fn(y_hat, y)
+            with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+                z = student(x)
+                y_hat = ae.decode(z)
+                loss = loss_fn(y_hat, y)
 
-            loss.backward()
-            optimizer.step()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                list(student.parameters()) + ae_decode_params, args.grad_clip
+            )
+            scaler.step(optimizer)
+            scaler.update()
 
             tr_loss += loss.item() * x.size(0)
             n += x.size(0)
 
-        tr_loss /= n
+        tr_loss /= max(n, 1)
 
         # Validation
         student.eval()
@@ -241,18 +280,33 @@ def main():
         with torch.no_grad():
             for x, y in val_loader:
                 x, y = x.to(device), y.to(device)
-                z = student(x)
-                y_hat = ae.decode(z)
-                loss = loss_fn(y_hat, y)
+                with torch.amp.autocast(device.type, enabled=(device.type == "cuda")):
+                    z = student(x)
+                    y_hat = ae.decode(z)
+                    loss = loss_fn(y_hat, y)
                 va_loss += loss.item() * x.size(0)
                 n += x.size(0)
 
-        va_loss /= n
+        va_loss /= max(n, 1)
 
         print(f"Epoch {epoch:03d} train={tr_loss:.6f} val={va_loss:.6f}")
 
-        if scheduler is not None:
-            scheduler.step(va_loss)
+        if epoch <= args.warmup_epochs:
+            warmup_scheduler.step()
+        elif plateau_scheduler is not None:
+            plateau_scheduler.step(va_loss)
+
+        torch.save(
+            {
+                "student": student.state_dict(),
+                "ae": ae.state_dict(),
+                "epoch": epoch,
+                "val_loss": va_loss,
+                "y_mean": y_mean,
+                "y_std": y_std,
+            },
+            out_dir / "last.pt",
+        )
 
         if va_loss < best_val:
             best_val = va_loss
@@ -262,6 +316,8 @@ def main():
                     "ae": ae.state_dict(),
                     "epoch": epoch,
                     "best_val": best_val,
+                    "y_mean": y_mean,
+                    "y_std": y_std,
                 },
                 out_dir / "best.pt",
             )

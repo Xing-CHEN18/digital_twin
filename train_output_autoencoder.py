@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import gzip
 import io
 import math
 import random
@@ -87,6 +88,7 @@ def make_output_only_loader(
     std: float = 1.0,
     resampled: bool = False,
     samples_per_epoch: int | None = None,
+    output_key: str = "output.npy.gz",
 ):
     """
     Loads output.npy from WebDataset shards.
@@ -109,7 +111,12 @@ def make_output_only_loader(
     def to_tensor(y):
         # y can be np.ndarray or bytes depending on decoder / version
         if isinstance(y, (bytes, bytearray, memoryview)):
-            y = np.load(io.BytesIO(y))
+            data = bytes(y)
+            try:
+                data = gzip.decompress(data)
+            except Exception:
+                pass
+            y = np.load(io.BytesIO(data))
 
         if not isinstance(y, np.ndarray):
             raise TypeError(f"Expected numpy array or bytes for output.npy, got {type(y)}")
@@ -132,8 +139,7 @@ def make_output_only_loader(
         return t
 
     ds = (
-        ds.decode()
-          .to_tuple("output.npy")
+        ds.to_tuple(output_key)
           .map_tuple(to_tensor)
     )
 
