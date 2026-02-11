@@ -1,0 +1,11 @@
+# Python
+# ML artifacts
+#checkpoints/
+outputs/
+log/
+#Scripts_old/
+
+# Datasets (DO NOT TRACK)
+exp_data/
+#datasets/
+

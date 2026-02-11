@@ -1,0 +1,18 @@
+usage: train_e2e_scratch.py [-h] --prepared_wds PREPARED_WDS --out_dir OUT_DIR
+                            [--enc_feat_dim ENC_FEAT_DIM]
+                            [--map_hidden MAP_HIDDEN]
+                            [--map_layers MAP_LAYERS]
+                            [--latent_dim LATENT_DIM]
+                            [--dec_bottleneck_ch DEC_BOTTLENECK_CH]
+                            [--dec_base_ch DEC_BASE_CH]
+                            [--normalize_y {none,standard}]
+                            [--y_stat_batches Y_STAT_BATCHES]
+                            [--batch_size BATCH_SIZE] [--epochs EPOCHS]
+                            [--lr LR] [--weight_decay WEIGHT_DECAY]
+                            [--warmup_epochs WARMUP_EPOCHS]
+                            [--grad_clip GRAD_CLIP]
+                            [--scheduler {none,plateau}] [--resume RESUME]
+                            [--num_workers NUM_WORKERS]
+                            [--shuffle_buffer SHUFFLE_BUFFER]
+                            [--train_frac TRAIN_FRAC] [--seed SEED]
+train_e2e_scratch.py: error: the following arguments are required: --prepared_wds, --out_dir
